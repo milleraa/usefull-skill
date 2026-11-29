@@ -6,13 +6,40 @@ import json
 import subprocess
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageStat
 from quotes import quote_errors
+
+
+def contact_sheets(run, manifest):
+    folder = run / 'sheets'
+    folder.mkdir(exist_ok=True)
+    index = {}
+    for group, item in enumerate(manifest, 1):
+        frames = item['frames']
+        if not frames:
+            continue
+        cols = min(4, len(frames))
+        sheet = Image.new('RGB', (320 * cols, 204 * ((len(frames) + cols - 1) // cols)))
+        draw = ImageDraw.Draw(sheet)
+        for i, frame in enumerate(frames):
+            key = f'{group:02}.{i + 1:02}'
+            index[key] = frame
+            x, y = i % cols * 320, i // cols * 204
+            with Image.open(run / frame['path']) as image:
+                image.thumbnail((320, 180))
+                sheet.paste(image, (x, y))
+            draw.text((x + 4, y + 182), f"{key}   {frame['time']:.3f}s", fill='white')
+        sheet.save(folder / f'episode-{group:02}.jpg')
+    (folder / 'index.json').write_text(json.dumps(index, indent=2) + '\n')
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('run', type=Path)
+parser.add_argument('--sheets-only', action='store_true', help='build contact sheets from existing frames.json without FFmpeg')
 args = parser.parse_args()
 run = args.run
+if args.sheets_only:
+    contact_sheets(run, json.loads((run / 'frames.json').read_text()))
+    raise SystemExit(0)
 source = json.loads((run / 'source.json').read_text())
 video = Path(source['video'])
 stat = video.stat()
@@ -62,3 +89,4 @@ for item in plan:
 temp = run / 'frames.json.tmp'
 temp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
 temp.replace(run / 'frames.json')
+contact_sheets(run, manifest)

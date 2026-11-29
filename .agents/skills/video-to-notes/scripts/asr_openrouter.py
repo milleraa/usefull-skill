@@ -4,12 +4,19 @@ import hashlib
 import io
 import json
 import os
+import sys
 import tempfile
+import time
 import wave
 from pathlib import Path
 
 MODEL = 'openai/whisper-large-v3'
 URL = 'https://openrouter.ai/api/v1/audio/transcriptions'
+
+
+def clock(seconds):
+    minutes, seconds = divmod(seconds, 60)
+    return f'{int(minutes):02}:{seconds:02.0f}' if seconds.is_integer() else f'{int(minutes):02}:{seconds:06.3f}'
 
 
 def save_json(path, data):
@@ -18,7 +25,7 @@ def save_json(path, data):
     Path(tmp.name).replace(path)
 
 
-def transcribe(audio, key, language, prompt, cache=None):
+def transcribe(audio, key, language, prompt, cache=None, chunk_seconds=360):
     import requests
 
     fields = {'model': MODEL, 'response_format': 'verbose_json',
@@ -32,14 +39,18 @@ def transcribe(audio, key, language, prompt, cache=None):
         if (wav.getnchannels(), wav.getsampwidth(), rate) != (1, 2, 16000):
             raise ValueError('expected prepared mono PCM16 at 16000 Hz')
         duration = wav.getnframes() / rate
+        chunk_size = chunk_seconds * rate
+        total = (wav.getnframes() + chunk_size - 1) // chunk_size
         while wav.tell() < wav.getnframes():
+            number = wav.tell() // chunk_size + 1
             offset = wav.tell() / rate
             if offset:
                 cuts.append(offset)
             buf = io.BytesIO()
             with wave.open(buf, 'wb') as chunk:
                 chunk.setparams(wav.getparams())
-                chunk.writeframes(wav.readframes(360 * rate))
+                chunk.writeframes(wav.readframes(chunk_size))
+            label = f'{number}/{total} {clock(offset)}-{clock(wav.tell() / rate)}'
             digest = hashlib.sha256(params)
             digest.update(buf.getbuffer())
             checkpoint = cache / f'{int(offset)}-{digest.hexdigest()}.json' if cache is not None else None
@@ -47,12 +58,15 @@ def transcribe(audio, key, language, prompt, cache=None):
             if cached:
                 payload = json.loads(checkpoint.read_text(encoding='utf-8'))
             else:
+                print(label, 'sending', file=sys.stderr, flush=True)
+                started = time.monotonic()
                 try:
                     response = requests.post(URL, headers={'Authorization': 'Bearer ' + key},
                                              data=fields, files={'file': ('audio.wav', buf.getvalue(), 'audio/wav')},
                                              allow_redirects=False, timeout=(15, 300))
-                except requests.RequestException:
-                    raise SystemExit(f'Network error at {offset:g}s; rerun the same command to resume.') from None
+                except requests.RequestException as error:
+                    raise SystemExit(f'{label}: {type(error).__name__} after {time.monotonic()-started:.1f}s; '
+                                     'rerun with the same chunk size to resume.') from None
                 if response.status_code != 200:
                     raise SystemExit(f'OpenRouter HTTP {response.status_code} at {offset:g}s; no automatic retry.')
                 payload = response.json()
@@ -69,6 +83,8 @@ def transcribe(audio, key, language, prompt, cache=None):
                     segments.append(dict(start=start, end=end, text=text))
             if checkpoint is not None and not cached:
                 save_json(checkpoint, {'segments': rows})
+            status = 'cached' if cached else ('saved' if checkpoint else 'received')
+            print(label, status, file=sys.stderr, flush=True)
     result = dict(duration_s=duration, cuts_s=cuts, segments=segments, model=MODEL, backend='openrouter')
     if prompt:
         result['initial_prompt'] = prompt
@@ -82,6 +98,7 @@ def main():
     parser.add_argument('output', type=Path, nargs='?')
     parser.add_argument('--language')
     parser.add_argument('--prompt-file', type=Path)
+    parser.add_argument('--chunk-seconds', type=int, default=360, help='OpenRouter chunk duration (default: 360; try 180 for new runs on unstable networks)')
     args = parser.parse_args()
     key = os.environ.get('OPENROUTER_API_KEY', '').strip()
     if not key:
@@ -91,8 +108,10 @@ def main():
         return
     if not args.audio or not args.output:
         parser.error('audio and output are required')
+    if not 1 <= args.chunk_seconds <= 360:
+        parser.error('--chunk-seconds must be between 1 and 360')
     prompt = args.prompt_file.read_text(encoding='utf-8-sig').strip() if args.prompt_file else None
-    result = transcribe(args.audio, key, args.language, prompt, args.output.parent / 'asr-chunks')
+    result = transcribe(args.audio, key, args.language, prompt, args.output.parent / 'asr-chunks', args.chunk_seconds)
     save_json(args.output, result)
 
 
