@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -58,11 +59,15 @@ def transcribe(audio, key, language, prompt, cache=None, chunk_seconds=360):
             if cached:
                 payload = json.loads(checkpoint.read_text(encoding='utf-8'))
             else:
+                ogg = subprocess.run(
+                    ['ffmpeg', '-nostdin', '-v', 'error', '-f', 'wav', '-i', 'pipe:0',
+                     '-ac', '1', '-c:a', 'libopus', '-b:a', '64k', '-vbr', 'off', '-f', 'ogg', 'pipe:1'],
+                    input=buf.getvalue(), stdout=subprocess.PIPE, check=True).stdout
                 print(label, 'sending', file=sys.stderr, flush=True)
                 started = time.monotonic()
                 try:
                     response = requests.post(URL, headers={'Authorization': 'Bearer ' + key},
-                                             data=fields, files={'file': ('audio.wav', buf.getvalue(), 'audio/wav')},
+                                             data=fields, files={'file': ('audio.ogg', ogg, 'audio/ogg')},
                                              allow_redirects=False, timeout=(15, 300))
                 except requests.RequestException as error:
                     raise SystemExit(f'{label}: {type(error).__name__} after {time.monotonic()-started:.1f}s; '

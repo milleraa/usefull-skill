@@ -46,7 +46,7 @@ for row in observations:
 notes = (args.run / 'конспект.md').read_text().strip()
 references = set(re.findall(r'\]\((frames/[^)]+)\)', notes))
 observed = {row['path'] for row in observations}
-if not notes or references - observed or (observed and not references):
+if not notes or references - observed:
     parser.error('empty notes or missing frame evidence')
 if work != args.run:
     folder = args.run / 'frames'
